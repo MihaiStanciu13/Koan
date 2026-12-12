@@ -1,20 +1,23 @@
-# deps updated 2026-04-06
-fastapi
-uvicorn
+# Pinned 2026-12-12 (Koan 2.0 Phase 1). Every deploy used to pull the latest
+# release of each package; pins keep Railway builds reproducible. Bump
+# deliberately and run `python -m pytest` before deploying.
+fastapi==0.168.0
+starlette==1.10.0
+uvicorn==0.56.0
 motor==3.7.1
-pymongo>=4.9,<5.0
-python-jose
-passlib
+pymongo==4.20.3
+python-jose==3.5.0
+passlib==1.9.6
 bcrypt==4.0.1
-python-multipart
-pydantic[email]
-httpx
-python-dotenv
-google-auth
-google-auth-oauthlib
-google-auth-httplib2
-google-api-python-client
-msal
-anthropic
-apscheduler
-certifi
+python-multipart==0.0.34
+pydantic[email]==2.14.4
+httpx==0.29.0
+python-dotenv==1.2.4
+google-auth==2.63.5
+google-auth-oauthlib==1.5.0
+google-auth-httplib2==0.4.4
+google-api-python-client==2.204.1
+msal==1.40.0
+anthropic==2.20.0
+apscheduler==3.11.3
+certifi==2026.11.20
