@@ -60,6 +60,7 @@ export default function SettingsScreen() {
   
   // Local states
   const [notificationsEnabled, setNotificationsEnabled] = useState(true);
+  const [aiConsent, setAiConsent] = useState(false);
   const [connectedTools, setConnectedTools] = useState<string[]>([]);
   const [microMode, setMicroMode] = useState('standard');
   const [anchorAction, setAnchorAction] = useState('close one loop');
@@ -121,6 +122,7 @@ export default function SettingsScreen() {
         .catch(() => setMonthlyPrice(null));
 
       setNotificationsEnabled(prefs.notification_enabled ?? true);
+      setAiConsent(prefs.ai_consent === true);
       setConnectedTools(prefs.connected_tools || []);
       // Apple Health: the local device-truth flag is the source of truth, not the
       // (subscription-gated, can-fail) backend connected_tools array.
@@ -173,6 +175,34 @@ export default function SettingsScreen() {
     }
   };
 
+
+  // App Store 5.1.2(i): explicit, informed permission before any data is
+  // sent to a third-party AI. The backend refuses Claude calls without it.
+  const toggleAiConsent = (next: boolean) => {
+    if (!next) {
+      setAiConsent(false);
+      updatePreference('ai_consent', false);
+      return;
+    }
+    Alert.alert(
+      'AI-written wording',
+      'Koan can ask Claude, an AI model made by Anthropic, to word your nudges and ' +
+        'weekly reflection. Koan computes everything itself and sends only short, ' +
+        'derived descriptions (for example, which patterns were noticed this week). ' +
+        'Raw Health data, calendar event details, locations and app names are never sent. ' +
+        'You can turn this off at any time.',
+      [
+        { text: 'Not now', style: 'cancel' },
+        {
+          text: 'Allow',
+          onPress: () => {
+            setAiConsent(true);
+            updatePreference('ai_consent', true);
+          },
+        },
+      ],
+    );
+  };
 
   const toggleNotifications = async () => {
     const newValue = !notificationsEnabled;
@@ -500,6 +530,29 @@ export default function SettingsScreen() {
               <Switch
                 value={notificationsEnabled}
                 onValueChange={toggleNotifications}
+                trackColor={{ false: '#E6E6E4', true: '#5FAD8E' }}
+                thumbColor={'#FFFFFF'}
+              />
+            </View>
+          </View>
+        </View>
+
+        {/* Privacy */}
+        <View style={styles.section}>
+          <Text style={styles.sectionTitle}>Privacy</Text>
+          <View style={styles.card}>
+            <View style={styles.preferenceRow}>
+              <View style={styles.preferenceLeft}>
+                <Text style={styles.preferenceName}>AI-written wording</Text>
+                <Text style={styles.preferenceDescription}>
+                  {aiConsent
+                    ? 'On. Short derived descriptions are sent to Claude (Anthropic).'
+                    : 'Off. Koan uses its own fixed wording; nothing is sent to an AI.'}
+                </Text>
+              </View>
+              <Switch
+                value={aiConsent}
+                onValueChange={toggleAiConsent}
                 trackColor={{ false: '#E6E6E4', true: '#5FAD8E' }}
                 thumbColor={'#FFFFFF'}
               />
