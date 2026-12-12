@@ -27,6 +27,7 @@ import {
 } from '../../services/screenTime';
 import { DeviceActivitySelectionSheetViewPersisted } from 'react-native-device-activity';
 import * as WebBrowser from 'expo-web-browser';
+import Purchases from 'react-native-purchases';
 
 const WORKPLACE_TOOLS = [
   { id: 'apple_health', name: 'Apple Health', icon: 'heart-outline', color: '#EA4335' },
@@ -53,6 +54,8 @@ export default function SettingsScreen() {
   const { user, logout } = useAuth();
   const [preferences, setPreferences] = useState<any>(null);
   const [subscription, setSubscription] = useState<any>(null);
+  // Localized App Store price from RevenueCat (read-only); null hides the badge.
+  const [monthlyPrice, setMonthlyPrice] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   
   // Local states
@@ -110,6 +113,12 @@ export default function SettingsScreen() {
 
       setPreferences(prefs);
       setSubscription(sub);
+
+      // Price badge: read the current offering's monthly package. Never block
+      // or fail settings on this — no offering means no badge.
+      Purchases.getOfferings()
+        .then((o) => setMonthlyPrice(o.current?.monthly?.product.priceString ?? null))
+        .catch(() => setMonthlyPrice(null));
 
       setNotificationsEnabled(prefs.notification_enabled ?? true);
       setConnectedTools(prefs.connected_tools || []);
@@ -268,20 +277,9 @@ export default function SettingsScreen() {
           Alert.alert('Error', 'Could not connect Microsoft 365. Please try again.');
         }
       }
-    } else {
-      // Mock for other tools
-      const newTools = connectedTools.includes(toolId)
-        ? connectedTools.filter(t => t !== toolId)
-        : [...connectedTools, toolId];
-
-      setConnectedTools(newTools);
-      await updatePreference('connected_tools', newTools);
-
-      const tool = WORKPLACE_TOOLS.find(t => t.id === toolId);
-      if (newTools.includes(toolId) && tool) {
-        Alert.alert('Connected', `${tool.name} connected. Full integration coming soon.`);
-      }
     }
+    // Every id in WORKPLACE_TOOLS has a real handler above; there is no
+    // generic "connect" path any more.
   };
 
   const initiateGoogleCalendarOAuth = async () => {
@@ -392,9 +390,11 @@ export default function SettingsScreen() {
                   )}
                 </View>
                 <View style={styles.subscriptionRight}>
-                  <View style={styles.priceBadge}>
-                    <Text style={styles.priceText}>${subscription.monthly_price}/mo</Text>
-                  </View>
+                  {monthlyPrice && (
+                    <View style={styles.priceBadge}>
+                      <Text style={styles.priceText}>{monthlyPrice}/mo</Text>
+                    </View>
+                  )}
                   <Ionicons name="chevron-forward" size={16} color="#3A3A3A" style={{ opacity: 0.4 }} />
                 </View>
               </View>

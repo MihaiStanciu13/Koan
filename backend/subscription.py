@@ -1,5 +1,4 @@
 from fastapi import APIRouter, Depends, HTTPException
-from motor.motor_asyncio import AsyncIOMotorDatabase, AsyncIOMotorClient
 from datetime import datetime, timedelta
 from pathlib import Path
 from dotenv import load_dotenv
@@ -13,51 +12,28 @@ import logging
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
-# Get MongoDB connection
-mongo_url = os.getenv('MONGO_URL')
-if not mongo_url:
-    raise RuntimeError("MONGO_URL environment variable is not set")
-db_name = os.getenv('DB_NAME', 'behavioral_nudge_db')
-client = AsyncIOMotorClient(mongo_url)
-db = client[db_name]
+# Shared MongoDB client (see auth.py).
+from auth import db
 
 router = APIRouter(prefix="/subscription", tags=["subscription"])
 logger = logging.getLogger(__name__)
-
-# Mocked Stripe integration
-MOCKED_STRIPE_PRICE_ID = "price_mock_monthly_subscription"
-MOCKED_MONTHLY_PRICE = 9.99
 
 @router.get("/status")
 async def get_subscription_status(
     current_user: User = Depends(get_current_user)
 ):
-    """Get current subscription status"""
+    """Get current subscription status. Prices come from RevenueCat offerings
+    on the client (localized App Store price), never from the backend."""
     trial_days_remaining = 0
     if current_user.trial_ends:
         days_left = (current_user.trial_ends - _utcnow()).days
         trial_days_remaining = max(0, days_left)
-    
+
     return {
         "status": current_user.subscription_status,
         "trial_ends": current_user.trial_ends,
         "trial_days_remaining": trial_days_remaining,
         "subscription_ends": current_user.subscription_ends,
-        "monthly_price": MOCKED_MONTHLY_PRICE
-    }
-
-@router.post("/create-checkout")
-async def create_checkout_session(
-    current_user: User = Depends(get_current_user)
-):
-    """Create a Stripe checkout session (mocked)"""
-    # In production, this would create a real Stripe checkout session
-    # For now, we return a mocked checkout URL
-    
-    return {
-        "checkout_url": "https://checkout.stripe.com/mocked-session",
-        "session_id": "mock_session_123456",
-        "message": "This is a mocked Stripe checkout. In production, this would redirect to Stripe."
     }
 
 @router.post("/activate")

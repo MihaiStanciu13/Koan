@@ -1,12 +1,12 @@
 from fastapi import APIRouter, Depends, HTTPException
-from motor.motor_asyncio import AsyncIOMotorDatabase, AsyncIOMotorClient
+from motor.motor_asyncio import AsyncIOMotorDatabase
 from datetime import datetime, timedelta
-from typing import List, Dict
+from typing import Dict
 from pydantic import BaseModel
 from pathlib import Path
 from dotenv import load_dotenv
 import os
-from models import PhoneBehavior, WorkplaceData, User
+from models import PhoneBehavior, User
 from auth import get_current_user
 import logging
 
@@ -14,11 +14,8 @@ import logging
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
-# Get MongoDB connection
-mongo_url = os.getenv('MONGO_URL', 'mongodb://localhost:27017')
-db_name = os.getenv('DB_NAME', 'behavioral_nudge_db')
-client = AsyncIOMotorClient(mongo_url)
-db = client[db_name]
+# Shared MongoDB client (see auth.py).
+from auth import db
 
 router = APIRouter(prefix="/behavior", tags=["behavior"])
 logger = logging.getLogger(__name__)
@@ -48,28 +45,7 @@ async def record_phone_behavior(
         return {"status": "recorded", "timestamp": behavior.timestamp}
     except Exception as e:
         logger.error(f"Error recording phone behavior: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-@router.post("/workplace")
-async def record_workplace_data(
-    event: BehaviorEvent,
-    current_user: User = Depends(get_current_user)
-):
-    """Record workplace tool data (mocked for now)"""
-    try:
-        workplace_data = WorkplaceData(
-            user_id=current_user.id,
-            source=event.metadata.get("source", "unknown"),
-            event_type=event.event_type,
-            metadata=event.metadata
-        )
-        
-        await db.workplace_data.insert_one(workplace_data.dict())
-        
-        return {"status": "recorded", "timestamp": workplace_data.timestamp}
-    except Exception as e:
-        logger.error(f"Error recording workplace data: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Internal error")
 
 @router.get("/summary")
 async def get_behavior_summary(
@@ -86,32 +62,22 @@ async def get_behavior_summary(
             "timestamp": {"$gte": cutoff_date}
         }).to_list(1000)
         
-        # Get workplace data
-        workplace_data = await db.workplace_data.find({
-            "user_id": current_user.id,
-            "timestamp": {"$gte": cutoff_date}
-        }).to_list(1000)
-        
         # Aggregate statistics
         phone_event_counts = {}
         for behavior in phone_behaviors:
             event_type = behavior["event_type"]
             phone_event_counts[event_type] = phone_event_counts.get(event_type, 0) + 1
         
-        workplace_event_counts = {}
-        for data in workplace_data:
-            event_type = data["event_type"]
-            workplace_event_counts[event_type] = workplace_event_counts.get(event_type, 0) + 1
-        
         return {
             "period_days": days,
             "phone_behaviors": phone_event_counts,
-            "workplace_patterns": workplace_event_counts,
-            "total_events": len(phone_behaviors) + len(workplace_data)
+            # Kept for response-shape compatibility; the workplace mock is gone.
+            "workplace_patterns": {},
+            "total_events": len(phone_behaviors)
         }
     except Exception as e:
         logger.error(f"Error getting behavior summary: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Internal error")
 
 async def check_behavior_triggers(db: AsyncIOMotorDatabase, user_id: str, event_type: str, metadata: Dict = None):
     """Check if behavior should trigger a nudge"""

@@ -76,13 +76,6 @@ class PhoneBehavior(BaseModel):
     event_type: str  # pickup, inactivity, long_session, app_switch, late_night
     metadata: Dict = {}
 
-class WorkplaceData(BaseModel):
-    user_id: str
-    timestamp: datetime = Field(default_factory=datetime.utcnow)
-    source: str  # gmail, outlook, slack, teams, calendar
-    event_type: str  # email_spike, meeting_density, unread_pileup
-    metadata: Dict = {}
-
 # Preferences Models
 class Preferences(BaseModel):
     user_id: str

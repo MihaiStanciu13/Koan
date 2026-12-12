@@ -140,10 +140,6 @@ export const subscriptionAPI = {
     const response = await api.get('/subscription/status');
     return response.data;
   },
-  createCheckout: async () => {
-    const response = await api.post('/subscription/create-checkout');
-    return response.data;
-  },
   activate: async () => {
     const response = await api.post('/subscription/activate');
     return response.data;
