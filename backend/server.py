@@ -6,8 +6,8 @@ import time
 from typing import Optional
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
-from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorDatabase
-import certifi
+from motor.motor_asyncio import AsyncIOMotorDatabase
+import hmac
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 import os
@@ -21,7 +21,7 @@ ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
 # Import routers
-from auth import router as auth_router, get_current_user, require_active_subscription
+from auth import router as auth_router, get_current_user, require_active_subscription, create_oauth_state, verify_oauth_state
 from behavioral_monitor import router as behavior_router
 from subscription import router as subscription_router
 from models import User, Preferences, PreferencesUpdate, Nudge, NudgeResponse, HealthSignalCreate, _utcnow
@@ -36,13 +36,9 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# MongoDB connection
-mongo_url = os.getenv('MONGO_URL')
-if not mongo_url:
-    raise RuntimeError("MONGO_URL environment variable is not set")
-db_name = os.getenv('DB_NAME', 'behavioral_nudge_db')
-client = AsyncIOMotorClient(mongo_url, tlsCAFile=certifi.where())
-db = client[db_name]
+# MongoDB connection — one shared client for the whole app (created in auth.py,
+# which fails fast if MONGO_URL is missing).
+from auth import client, db
 
 # Dependency to get database
 async def get_db() -> AsyncIOMotorDatabase:
@@ -215,7 +211,7 @@ async def revenuecat_webhook(request: Request):
     """
     expected = os.getenv("REVENUECAT_WEBHOOK_AUTH_HEADER")
     provided = request.headers.get("authorization") or request.headers.get("Authorization")
-    if not expected or provided != expected:
+    if not expected or not provided or not hmac.compare_digest(provided.encode(), expected.encode()):
         raise HTTPException(status_code=401, detail="Unauthorized")
 
     try:
@@ -414,7 +410,8 @@ scheduler = AsyncIOScheduler()
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Startup
-    logger.info(f"Starting app, connecting to MongoDB at {mongo_url}")
+    # Never log MONGO_URL: it contains the database credentials.
+    logger.info("Starting app, connecting to MongoDB")
 
     scheduler.add_job(run_daily_nudge_evaluation, CronTrigger(hour=9, minute=0))
     # Hourly so the Sunday koan push can fire at 08:00 in each user's local time.
@@ -458,7 +455,9 @@ class RateLimitMiddleware:
             headers = dict(scope.get("headers", []))
             forwarded = headers.get(b"x-forwarded-for", b"").decode()
             client = scope.get("client")
-            ip = forwarded.split(",")[0].strip() if forwarded else (client[0] if client else "unknown")
+            # The left-most X-Forwarded-For entry is client-controlled; the
+            # right-most one is appended by Railway's edge proxy, so use that.
+            ip = forwarded.split(",")[-1].strip() if forwarded else (client[0] if client else "unknown")
 
             now = time.time()
             _rate_store[ip] = [t for t in _rate_store[ip] if t > now - _WINDOW]
@@ -548,14 +547,14 @@ async def update_push_token(
     return {"status": "updated", "push_token": token}
 
 # Google Calendar Integration endpoints
-from google_calendar import get_auth_url, exchange_code_for_tokens, get_meeting_density
+from google_calendar import get_auth_url, exchange_code_for_tokens, get_meeting_density_for_user
 
 @api_router.get("/integrations/calendar/auth-url")
 async def get_calendar_auth_url(
     current_user: User = Depends(get_current_user)
 ):
     """Returns the Google OAuth URL for the frontend to open."""
-    url = get_auth_url(user_id=current_user.id)
+    url = get_auth_url(state=create_oauth_state(current_user.id, "google"))
     return {"auth_url": url}
 
 @api_router.get("/integrations/calendar/callback")
@@ -572,21 +571,23 @@ async def calendar_oauth_callback(
     from fastapi.responses import RedirectResponse
     if error or not code:
         return RedirectResponse(url="koan://calendar-cancelled")
+    user_id = verify_oauth_state(state, "google")
+    if not user_id:
+        logger.warning("Google OAuth callback with invalid/expired state")
+        return RedirectResponse(url="koan://calendar-error")
     try:
         tokens = await exchange_code_for_tokens(code)
-        # State contains the user_id we passed in the auth URL
-        if state:
-            await db.users.update_one(
-                {"id": state},
-                {"$set": {
-                    "google_calendar_token": tokens["access_token"],
-                    "google_calendar_refresh_token": tokens["refresh_token"],
-                    "google_calendar_connected": True,
-                }}
-            )
+        await db.users.update_one(
+            {"id": user_id},
+            {"$set": {
+                "google_calendar_token": tokens["access_token"],
+                "google_calendar_refresh_token": tokens.get("refresh_token") or "",
+                "google_calendar_connected": True,
+            }}
+        )
         return RedirectResponse(url="koan://calendar-connected")
     except Exception as e:
-        print(f"OAuth callback error: {e}")
+        logger.error(f"Google OAuth callback error: {type(e).__name__}")
         return RedirectResponse(url="koan://calendar-error")
 
 @api_router.delete("/integrations/calendar/disconnect")
@@ -621,22 +622,19 @@ async def get_calendar_today(
     user = await db.users.find_one({"id": current_user.id})
     if not user or not user.get("google_calendar_token"):
         return {"connected": False}
-    density = await get_meeting_density(
-        user["google_calendar_token"],
-        user.get("google_calendar_refresh_token", "")
-    )
+    density = await get_meeting_density_for_user(db, user)
     return {"connected": True, **density}
 
 # Microsoft 365 Calendar Integration endpoints
 from microsoft_calendar import (
     get_auth_url as ms_get_auth_url,
     exchange_code_for_tokens as ms_exchange_code,
-    get_meeting_density as ms_get_meeting_density,
+    get_meeting_density_for_user as ms_get_meeting_density_for_user,
 )
 
 @api_router.get("/integrations/microsoft/auth-url")
 async def get_microsoft_auth_url(current_user: User = Depends(get_current_user)):
-    url = ms_get_auth_url(user_id=current_user.id)
+    url = ms_get_auth_url(state=create_oauth_state(current_user.id, "microsoft"))
     return {"auth_url": url}
 
 
@@ -649,24 +647,27 @@ async def microsoft_oauth_callback(
     from fastapi.responses import RedirectResponse
     if error or not code:
         return RedirectResponse(url="koan://microsoft-cancelled")
+    user_id = verify_oauth_state(state, "microsoft")
+    if not user_id:
+        logger.warning("Microsoft OAuth callback with invalid/expired state")
+        return RedirectResponse(url="koan://microsoft-error")
     try:
         tokens = await ms_exchange_code(code)
-        if state:
-            await db.users.update_one(
-                {"id": state},
-                {"$set": {
-                    "microsoft_access_token": tokens["access_token"],
-                    "microsoft_refresh_token": tokens["refresh_token"],
-                    "microsoft_connected": True,
-                }}
-            )
-            await db.preferences.update_one(
-                {"user_id": state},
-                {"$addToSet": {"connected_tools": "microsoft365"}},
-            )
+        await db.users.update_one(
+            {"id": user_id},
+            {"$set": {
+                "microsoft_access_token": tokens["access_token"],
+                "microsoft_refresh_token": tokens["refresh_token"],
+                "microsoft_connected": True,
+            }}
+        )
+        await db.preferences.update_one(
+            {"user_id": user_id},
+            {"$addToSet": {"connected_tools": "microsoft365"}},
+        )
         return RedirectResponse(url="koan://microsoft-connected")
     except Exception as e:
-        print(f"Microsoft OAuth callback error: {e}")
+        logger.error(f"Microsoft OAuth callback error: {type(e).__name__}")
         return RedirectResponse(url="koan://microsoft-error")
 
 
@@ -695,7 +696,7 @@ async def get_microsoft_today(current_user: User = Depends(get_current_user)):
     user = await db.users.find_one({"id": current_user.id})
     if not user or not user.get("microsoft_access_token"):
         return {"connected": False}
-    density = await ms_get_meeting_density(user["microsoft_access_token"])
+    density = await ms_get_meeting_density_for_user(db, user)
     return {"connected": True, **density}
 
 
@@ -755,7 +756,7 @@ async def get_pattern_nudge(
 # marked featured_at so it is excluded from the main nudge feed for the day.
 @api_router.get("/nudges/today-card")
 async def get_today_card(
-    tz_offset: int = 0,  # minutes east of UTC, supplied by the client
+    tz_offset: int = Query(default=0, ge=-14 * 60, le=14 * 60),  # minutes east of UTC, supplied by the client
     current_user: User = Depends(require_active_subscription)
 ):
     from koan_library import koan_for_week
@@ -830,7 +831,7 @@ async def mark_delivered(
     current_user: User = Depends(require_active_subscription)
 ):
     """Mark a nudge as delivered"""
-    await mark_nudge_delivered(db, nudge_id)
+    await mark_nudge_delivered(db, nudge_id, current_user.id)
     return {"status": "delivered"}
 
 @api_router.post("/nudges/{nudge_id}/opened")
@@ -839,7 +840,7 @@ async def mark_opened(
     current_user: User = Depends(require_active_subscription)
 ):
     """Mark a nudge as opened"""
-    await mark_nudge_opened(db, nudge_id)
+    await mark_nudge_opened(db, nudge_id, current_user.id)
     return {"status": "opened"}
 
 @api_router.post("/nudges/{nudge_id}/action")
@@ -850,7 +851,7 @@ async def record_nudge_action(
 ):
     """Record user action on a nudge"""
     await db.nudges.update_one(
-        {"id": nudge_id},
+        {"id": nudge_id, "user_id": current_user.id},
         {"$set": {"action_taken": response.action}}
     )
     return {"status": "recorded"}
@@ -870,8 +871,12 @@ async def evaluate_signal_endpoint(
     current_user: User = Depends(require_active_subscription)
 ):
     """Evaluate a real-time signal via the NudgeOrchestrator."""
+    try:
+        signal_type = SignalType(signal_request.signal_type)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Unknown signal_type")
     signal = Signal(
-        signal_type=SignalType(signal_request.signal_type),
+        signal_type=signal_type,
         strength=signal_request.strength,
         timestamp=_utcnow(),
         metadata=signal_request.metadata,
@@ -1029,8 +1034,12 @@ async def record_health_signal(
     signal: HealthSignalCreate,
     current_user: User = Depends(require_active_subscription)
 ):
-    """Receive daily health signal snapshot from the mobile app"""
-    doc = signal.dict()
+    """Receive daily health signal snapshot from the mobile app.
+
+    Two collectors post partial snapshots for the same date (HealthKit and the
+    on-device usage collector). Only the fields actually sent are written, so
+    one upload never nulls the other's fields."""
+    doc = signal.dict(exclude_none=True)
     doc["user_id"] = current_user.id
     doc["recorded_at"] = _utcnow()
     await db.health_signals.update_one(
@@ -1038,9 +1047,6 @@ async def record_health_signal(
         {"$set": doc},
         upsert=True
     )
-    # Evaluate patterns and create a nudge if warranted
-    detector = PatternDetector(db)
-    await detector.get_priority_nudge(current_user.id)
     return {"status": "ok"}
 
 @api_router.get("/health/signals")

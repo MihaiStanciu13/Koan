@@ -194,20 +194,30 @@ class AdaptiveNudgeEngine:
             
         return None
     
+    async def _last_nudge_time(self, user_id: str) -> Optional[datetime]:
+        """Most recent nudge time for the user. The `nudges` collection holds two
+        schemas: adaptive records (`timestamp`) and deliver_nudge records
+        (`created_at`). Reading only `timestamp` raised KeyError on the latter."""
+        times = []
+        for field in ("timestamp", "created_at"):
+            doc = await self.nudge_history_collection.find_one(
+                {"user_id": user_id, field: {"$type": "date"}},
+                sort=[(field, -1)],
+            )
+            if doc:
+                times.append(doc[field])
+        return max(times) if times else None
+
     async def check_fallback_nudge(self, user_id: str) -> Optional[Dict]:
         """
         Check if fallback nudge should be sent (no nudges in 36 hours).
         """
         # Get last nudge time
-        last_nudge = await self.nudge_history_collection.find_one(
-            {"user_id": user_id},
-            sort=[("timestamp", -1)]
-        )
-        
-        if not last_nudge:
+        last_time = await self._last_nudge_time(user_id)
+        if last_time is None:
             return None
-            
-        hours_since_last = (datetime.utcnow() - last_nudge["timestamp"]).total_seconds() / 3600
+
+        hours_since_last = (datetime.utcnow() - last_time).total_seconds() / 3600
         
         if hours_since_last >= self.FALLBACK_NUDGE_THRESHOLD_HOURS:
             # Check if we can send nudge now
@@ -259,13 +269,9 @@ class AdaptiveNudgeEngine:
             return False
         
         # Check minimum time between nudges
-        last_nudge = await self.nudge_history_collection.find_one(
-            {"user_id": user_id},
-            sort=[("timestamp", -1)]
-        )
-        
-        if last_nudge:
-            minutes_since_last = (timestamp - last_nudge["timestamp"]).total_seconds() / 60
+        last_time = await self._last_nudge_time(user_id)
+        if last_time is not None:
+            minutes_since_last = (timestamp - last_time).total_seconds() / 60
             if minutes_since_last < self.MIN_MINUTES_BETWEEN_NUDGES:
                 return False
         
@@ -378,6 +384,11 @@ class AdaptiveNudgeEngine:
         Record user interaction with a nudge (dismissed, engaged, ignored).
         Updates adaptive weights based on user response.
         """
+        # `action` becomes a field name in $set below — accept only known values,
+        # otherwise a client could overwrite arbitrary fields (e.g. user_id).
+        if action not in ("dismissed", "engaged", "ignored"):
+            logger.warning("record_nudge_interaction: rejected unknown action")
+            return
         try:
             oid = ObjectId(nudge_id)
         except Exception:
@@ -396,7 +407,7 @@ class AdaptiveNudgeEngine:
         )
 
         # Get nudge details
-        nudge = await self.nudge_history_collection.find_one({"_id": oid})
+        nudge = await self.nudge_history_collection.find_one({"_id": oid, "user_id": user_id})
         
         if not nudge:
             return

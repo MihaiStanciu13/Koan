@@ -12,6 +12,7 @@ import os
 import uuid
 import certifi
 import httpx
+import logging
 from models import UserCreate, UserLogin, User, SubscriptionStatus, Preferences, MicroMode, _utcnow
 
 # Load environment
@@ -27,12 +28,16 @@ client = AsyncIOMotorClient(mongo_url, tlsCAFile=certifi.where())
 db = client[db_name]
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+logger = logging.getLogger(__name__)
 security = HTTPBearer()
 
 SECRET_KEY = os.getenv("SECRET_KEY")
 if not SECRET_KEY:
     raise RuntimeError("SECRET_KEY environment variable is not set")
 ALGORITHM = "HS256"
+
+# Railway sets RAILWAY_ENVIRONMENT_NAME automatically ("production" for prod).
+IS_PRODUCTION = os.getenv("RAILWAY_ENVIRONMENT_NAME", "").lower() == "production"
 # ACCESS_TOKEN_EXPIRE_DAYS — set this env var in Railway (recommended: 7 for mobile apps)
 ACCESS_TOKEN_EXPIRE_DAYS = int(os.getenv("ACCESS_TOKEN_EXPIRE_DAYS", "7"))
 
@@ -53,6 +58,29 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
     to_encode.update({"exp": expire})
     encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
     return encoded_jwt
+
+def create_oauth_state(user_id: str, provider: str) -> str:
+    """Signed, short-lived OAuth `state` for calendar connections. Replaces the
+    raw user_id, which let anyone attach a calendar to any account."""
+    return jwt.encode(
+        {"sub": user_id, "purpose": f"oauth_state:{provider}",
+         "nonce": uuid.uuid4().hex, "exp": _utcnow() + timedelta(minutes=15)},
+        SECRET_KEY, algorithm=ALGORITHM,
+    )
+
+
+def verify_oauth_state(state: Optional[str], provider: str) -> Optional[str]:
+    """Return the user_id from a valid state for `provider`, else None."""
+    if not state:
+        return None
+    try:
+        payload = jwt.decode(state, SECRET_KEY, algorithms=[ALGORITHM])
+    except JWTError:
+        return None
+    if payload.get("purpose") != f"oauth_state:{provider}":
+        return None
+    return payload.get("sub")
+
 
 async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
     token = credentials.credentials
@@ -196,7 +224,9 @@ async def signup(user_data: UserCreate):
 async def login(user_data: UserLogin):
     # Find user
     user = await db.users.find_one({"email": user_data.email})
-    if not user or not verify_password(user_data.password, user["hashed_password"]):
+    # Accounts created with Sign in with Apple/Google have no password hash;
+    # passlib raises on an empty hash, which used to surface as a 500.
+    if not user or not user.get("hashed_password") or not verify_password(user_data.password, user["hashed_password"]):
         raise HTTPException(status_code=401, detail="Incorrect email or password")
     
     # Create access token
@@ -234,7 +264,10 @@ async def purge_user_data(database, user_id: str) -> dict:
     this function (that unregisters delete_account and 422s every deletion)."""
     counts = {"users": (await database.users.delete_one({"id": user_id})).deleted_count}
     for coll in ("preferences", "behavior_events", "nudges",
-                 "health_signals", "phone_behaviors", "api_usage"):
+                 "health_signals", "phone_behaviors", "api_usage",
+                 # added in Koan 2.0 Phase 1: previously left behind on deletion
+                 "webhook_events", "workplace_data", "nudge_weights",
+                 "ai_fallbacks", "weekly_reflections"):
         counts[coll] = (await database[coll].delete_many({"user_id": user_id})).deleted_count
     return counts
 
@@ -247,6 +280,13 @@ async def delete_account(current_user: User = Depends(get_current_user)):
 
 # ── Google SSO ────────────────────────────────────────────────────────────────
 
+def _google_client_ids() -> set:
+    """OAuth client ids allowed to mint tokens for Koan sign-in.
+    GOOGLE_OAUTH_CLIENT_IDS (comma-separated) wins; else GOOGLE_CLIENT_ID."""
+    raw = os.getenv("GOOGLE_OAUTH_CLIENT_IDS") or os.getenv("GOOGLE_CLIENT_ID") or ""
+    return {c.strip() for c in raw.split(",") if c.strip()}
+
+
 class GoogleAuthRequest(BaseModel):
     access_token: str
 
@@ -257,8 +297,25 @@ async def google_auth(data: GoogleAuthRequest):
     The frontend sends the access_token obtained from expo-auth-session.
     We verify it with Google's userinfo endpoint, then find-or-create the user.
     """
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
+    allowed_client_ids = _google_client_ids()
+    if not allowed_client_ids:
+        logger.error("Google sign-in refused: GOOGLE_OAUTH_CLIENT_IDS / GOOGLE_CLIENT_ID not set")
+        raise HTTPException(status_code=503, detail="Google sign-in is not configured")
+
+    async with httpx.AsyncClient(timeout=10.0) as hc:
+        # 1) Confirm the token was issued to one of Koan's OAuth clients.
+        #    Without this, a Google token minted for ANY app could sign in here.
+        info = await hc.get(
+            "https://oauth2.googleapis.com/tokeninfo",
+            params={"access_token": data.access_token},
+        )
+        if info.status_code != 200:
+            raise HTTPException(status_code=401, detail="Invalid Google access token")
+        token_info = info.json()
+        if (token_info.get("aud") not in allowed_client_ids
+                and token_info.get("azp") not in allowed_client_ids):
+            raise HTTPException(status_code=401, detail="Google token was not issued for Koan")
+        resp = await hc.get(
             "https://www.googleapis.com/oauth2/v2/userinfo",
             params={"access_token": data.access_token},
         )
@@ -273,6 +330,10 @@ async def google_auth(data: GoogleAuthRequest):
 
     if not google_id or not email:
         raise HTTPException(status_code=401, detail="Google token missing required fields")
+    # Accounts are linked by email below, so the email must be verified by
+    # Google; otherwise an unverified address could take over an account.
+    if google_user.get("verified_email") is not True:
+        raise HTTPException(status_code=401, detail="Google email is not verified")
 
     # Find existing user by google_id first, then by email
     user = await db.users.find_one({"google_id": google_id})
@@ -319,8 +380,16 @@ async def google_auth(data: GoogleAuthRequest):
 
 
 # ── Apple SSO ─────────────────────────────────────────────────────────────────
-# Apple team ID and bundle ID are read from environment variables.
-# TODO: Set APPLE_TEAM_ID and APPLE_BUNDLE_ID in Railway once the developer account is active.
+# The identity token's audience is the app's bundle id. The default matches
+# frontend/app.json (ios.bundleIdentifier); the old default "com.koan.app" made
+# every Sign in with Apple fail the audience check when the env var was unset.
+# APPLE_TEAM_ID is not needed for identity-token verification (it would only be
+# needed to call Apple's REST API, e.g. token revocation).
+APPLE_BUNDLE_ID = os.getenv("APPLE_BUNDLE_ID", "com.getkoan.app")
+if IS_PRODUCTION and not os.getenv("APPLE_BUNDLE_ID"):
+    raise RuntimeError(
+        "APPLE_BUNDLE_ID is not set in production (expected com.getkoan.app)"
+    )
 
 class AppleAuthRequest(BaseModel):
     identity_token: str
@@ -366,8 +435,8 @@ async def apple_auth(data: AppleAuthRequest):
     if not apple_key:
         raise HTTPException(status_code=401, detail="Apple public key not found for token kid")
 
-    # Bundle ID used as the JWT audience — set APPLE_BUNDLE_ID in Railway
-    apple_bundle_id = os.getenv("APPLE_BUNDLE_ID", "com.koan.app")
+    # Bundle ID used as the JWT audience (see APPLE_BUNDLE_ID above).
+    apple_bundle_id = APPLE_BUNDLE_ID
 
     try:
         claims = jwt.decode(

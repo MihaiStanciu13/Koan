@@ -349,17 +349,17 @@ async def get_pending_nudges(db: AsyncIOMotorDatabase, user_id: str):
 
     return [Nudge(**nudge) for nudge in nudges]
 
-async def mark_nudge_delivered(db: AsyncIOMotorDatabase, nudge_id: str):
+async def mark_nudge_delivered(db: AsyncIOMotorDatabase, nudge_id: str, user_id: str):
     """Mark a nudge as delivered"""
     await db.nudges.update_one(
-        {"id": nudge_id},
+        {"id": nudge_id, "user_id": user_id},
         {"$set": {"delivered": True}}
     )
 
-async def mark_nudge_opened(db: AsyncIOMotorDatabase, nudge_id: str):
+async def mark_nudge_opened(db: AsyncIOMotorDatabase, nudge_id: str, user_id: str):
     """Mark a nudge as opened"""
     await db.nudges.update_one(
-        {"id": nudge_id},
+        {"id": nudge_id, "user_id": user_id},
         {"$set": {"opened": True}}
     )
 
@@ -406,8 +406,9 @@ async def check_health_signal_triggers(db, user_id: str, signal: dict) -> Option
     if not nudge_message and signal.get("sleep_start") and len(recent) >= 3:
         sleep_starts = [r.get("sleep_start") for r in recent if r.get("sleep_start")]
         if len(sleep_starts) >= 3:
-            times = [int(t.replace(":", "")) for t in sleep_starts]
-            if max(times) - min(times) > 130:
+            from pattern_detector import bedtime_spread_minutes, SLEEP_TIMING_SPREAD_MINUTES
+            spread = bedtime_spread_minutes(sleep_starts)
+            if spread is not None and spread > SLEEP_TIMING_SPREAD_MINUTES:
                 nudge_message = "Your sleep schedule has been shifting. Consistency matters more than duration — your body clock notices the drift before you do."
                 nudge_type = "sleep_consistency"
                 explanation = "Bedtime has varied by more than 90 minutes across recent nights."

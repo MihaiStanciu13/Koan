@@ -14,6 +14,31 @@ except ImportError:
     anthropic = None
 
 
+# Bedtimes that vary by more than this (minutes) count as inconsistent.
+SLEEP_TIMING_SPREAD_MINUTES = 90
+
+
+def bedtime_spread_minutes(sleep_starts: list) -> Optional[int]:
+    """Spread (max - min, minutes) of "HH:MM" bedtimes on a night-anchored clock.
+
+    Times before noon are treated as after midnight (+24h), so 23:30 and 00:30
+    are 60 minutes apart. The previous HHMM-integer comparison (2330 vs 30)
+    flagged anyone who sometimes went to bed after midnight. Returns None if
+    any value cannot be parsed.
+    """
+    mins = []
+    for t in sleep_starts:
+        try:
+            hh, mm = map(int, str(t).split(":")[:2])
+        except (ValueError, TypeError):
+            return None
+        m = hh * 60 + mm
+        mins.append(m + 1440 if hh < 12 else m)
+    if not mins:
+        return None
+    return max(mins) - min(mins)
+
+
 class PatternDetector:
     def __init__(self, db):
         self.db = db
@@ -116,21 +141,10 @@ class PatternDetector:
 
         # ── Sleep patterns ──
         sleep_starts = [s.get("sleep_start") for s in signals[:5] if s.get("sleep_start")]
-        if len(sleep_starts) >= 3:
-            times = [int(t.replace(":", "")) for t in sleep_starts]
-            if max(times) - min(times) > 130:
-                triggered.append("sleep_timing_inconsistent")
-                ctx = {}
-                try:
-                    def _hhmm_to_mins(t_str: str) -> int:
-                        hh, mm = map(int, t_str.split(":"))
-                        mins = hh * 60 + mm
-                        return mins + 1440 if hh < 3 else mins
-                    mins_list = [_hhmm_to_mins(t) for t in sleep_starts]
-                    ctx["sleep_variance_minutes"] = max(mins_list) - min(mins_list)
-                except Exception:
-                    pass
-                self._pattern_contexts["sleep_timing_inconsistent"] = ctx
+        spread = bedtime_spread_minutes(sleep_starts) if len(sleep_starts) >= 3 else None
+        if spread is not None and spread > SLEEP_TIMING_SPREAD_MINUTES:
+            triggered.append("sleep_timing_inconsistent")
+            self._pattern_contexts["sleep_timing_inconsistent"] = {"sleep_variance_minutes": spread}
         sleep_durations = [s.get("sleep_duration_minutes") for s in signals[:3] if s.get("sleep_duration_minutes")]
         if len(sleep_durations) >= 2 and all(d < 390 for d in sleep_durations):
             triggered.append("sleep_duration_short")
@@ -198,14 +212,23 @@ class PatternDetector:
                 self._pattern_contexts["stress_resting_hr_elevated"] = ctx
 
         # ── Calendar context ──
+        # Each connected calendar is fetched once and reused below.
+        user = None
+        density: dict = {}
+        ms_data: dict = {}
         try:
             user = await self.db.users.find_one({"id": user_id})
             if user and user.get("google_calendar_token"):
-                from google_calendar import get_meeting_density
-                density = await get_meeting_density(
-                    user["google_calendar_token"],
-                    user.get("google_calendar_refresh_token", "")
-                )
+                from google_calendar import get_meeting_density_for_user
+                density = await get_meeting_density_for_user(self.db, user)
+            if user and user.get("microsoft_access_token"):
+                from microsoft_calendar import get_meeting_density_for_user as ms_density
+                ms_data = await ms_density(self.db, user)
+        except Exception:
+            pass  # calendar unavailable, continue without it
+
+        try:
+            if density.get("available"):
                 if density.get("back_to_back"):
                     triggered.append("stress_back_to_back_meetings")
                     ctx = {}
@@ -232,9 +255,7 @@ class PatternDetector:
 
         # ── Microsoft 365 Calendar context ──
         try:
-            if user and user.get("microsoft_access_token"):
-                from microsoft_calendar import get_meeting_density as ms_density
-                ms_data = await ms_density(user["microsoft_access_token"])
+            if ms_data.get("available"):
                 if ms_data.get("back_to_back"):
                     if "stress_back_to_back_meetings" not in triggered:
                         triggered.append("stress_back_to_back_meetings")
@@ -302,13 +323,10 @@ class PatternDetector:
 
         # ── Work-life boundary (calendar) ──
         # Reuses the `user` dict fetched in the Calendar context block above.
+        # NOTE: evening_meetings_this_week / weekend_meetings are not produced by
+        # the calendar modules yet, so these two triggers never fire today.
         try:
-            if user and user.get("google_calendar_token"):
-                from google_calendar import get_meeting_density
-                density = await get_meeting_density(
-                    user["google_calendar_token"],
-                    user.get("google_calendar_refresh_token", "")
-                )
+            if density.get("available"):
                 if density.get("evening_meetings_this_week", 0) >= 3:
                     triggered.append("boundary_evening_work")
                 if density.get("weekend_meetings", False):
@@ -317,9 +335,7 @@ class PatternDetector:
             pass
 
         try:
-            if user and user.get("microsoft_access_token"):
-                from microsoft_calendar import get_meeting_density as ms_density
-                ms_data = await ms_density(user["microsoft_access_token"])
+            if ms_data.get("available"):
                 if ms_data.get("evening_meetings_this_week", 0) >= 3:
                     if "boundary_evening_work" not in triggered:
                         triggered.append("boundary_evening_work")
