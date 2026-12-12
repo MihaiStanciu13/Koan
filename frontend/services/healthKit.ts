@@ -2,6 +2,7 @@ import { Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import type { HealthValue } from 'react-native-health';
 import { healthAPI } from './api';
+import { localDateString } from '../utils/dates';
 
 // Persisted across launches: set once the user successfully authorizes
 // HealthKit. Lets us safely collect data on later cold launches (when the
@@ -634,7 +635,8 @@ export async function collectAndSendHealthData(): Promise<void> {
     }
   } catch {}
 
-  const date = startOfYesterday.toISOString().split('T')[0];
+  // Local calendar date of "yesterday" (not the UTC date).
+  const date = localDateString(startOfYesterday);
 
   try {
     await healthAPI.recordSignal({

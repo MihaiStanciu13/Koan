@@ -99,23 +99,18 @@ export default function AnchorActionsScreen() {
     await cancelAnchorNotification(index);
     const [hours, minutes] = action.time.split(':').map(Number);
 
-    const now = new Date();
-    const scheduledTime = new Date();
-    scheduledTime.setHours(hours, minutes, 0, 0);
-
-    if (scheduledTime <= now) {
-      scheduledTime.setDate(scheduledTime.getDate() + 1);
-    }
-
+    // A DAILY trigger repeats every day at this local time. The previous
+    // one-shot DATE trigger fired once and only came back if this screen was
+    // reopened.
     const id = await Notifications.scheduleNotificationAsync({
       content: {
         title: 'Koan',
         body: action.notificationBody || action.text,
       },
       trigger: {
-        type: Notifications.SchedulableTriggerInputTypes.DATE,
-        date: scheduledTime,
-        repeats: false,
+        type: Notifications.SchedulableTriggerInputTypes.DAILY,
+        hour: hours,
+        minute: minutes,
       },
     });
 
@@ -130,19 +125,13 @@ export default function AnchorActionsScreen() {
       const storedTime = await AsyncStorage.getItem(`anchor_time_${i}`);
       if (!storedTime) continue;
       const [hours, minutes] = storedTime.split(':').map(Number);
-      const now = new Date();
-      const next = new Date();
-      next.setHours(hours, minutes, 0, 0);
-      if (next <= now) {
-        next.setDate(next.getDate() + 1);
-      }
       await cancelAnchorNotification(i);
       const id = await Notifications.scheduleNotificationAsync({
         content: { title: 'Koan', body: action.notificationBody || action.text },
         trigger: {
-          type: Notifications.SchedulableTriggerInputTypes.DATE,
-          date: next,
-          repeats: false,
+          type: Notifications.SchedulableTriggerInputTypes.DAILY,
+          hour: hours,
+          minute: minutes,
         },
       });
       await AsyncStorage.setItem(`anchor_notification_${i}`, id);

@@ -2,6 +2,7 @@ import { AppState, AppStateStatus } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { healthAPI, behaviorAPI } from './api';
 import { getScreenTimeThresholdsCrossedToday } from './screenTime';
+import { localDateString } from '../utils/dates';
 
 const STORAGE_KEY = 'koan_daily_signal';
 const PICKUP_KEY = 'koan_pickups';
@@ -27,7 +28,7 @@ interface DailySignal {
   evening_session_minutes: number;
 }
 
-const today = () => new Date().toISOString().split('T')[0];
+const today = () => localDateString();
 const timeNow = () => new Date().toTimeString().slice(0, 5);
 
 async function getSignal(): Promise<DailySignal> {

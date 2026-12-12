@@ -21,6 +21,7 @@ import { startSignalCollection, stopSignalCollection, flushToBackend } from '../
 import { requestHealthKitPermissions, collectAndSendHealthData } from '../../services/healthKit';
 import { format } from 'date-fns';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { localDateString } from '../../utils/dates';
 
 const LEARNING_MESSAGES_BY_PHASE = [
   // Phase 0: Just started
@@ -215,7 +216,7 @@ export default function HomeScreen() {
     if (Platform.OS === 'ios') {
       (async () => {
         try {
-          const today = new Date().toISOString().split('T')[0];
+          const today = localDateString();
           const lastCollected = await AsyncStorage.getItem('koan_health_collected_date');
           if (lastCollected !== today) {
             await collectAndSendHealthData();
