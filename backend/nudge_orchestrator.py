@@ -16,14 +16,12 @@ Sources
 
 import logging
 import random
-import uuid
 from datetime import datetime, timedelta
 from typing import Optional
 
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from adaptive_nudge_engine import Signal, SignalType
-from models import Nudge
 from nudge_engine import create_nudge, deliver_nudge
 from nudge_library import NUDGE_LIBRARY, get_nudge_message
 from pattern_detector import PatternDetector

@@ -92,6 +92,10 @@ class Preferences(BaseModel):
     tz_offset: int = 0  # minutes east of UTC; last reported by the client (today-card)
     last_koan_push_week: Optional[str] = None  # "YYYY-WW" of the last Sunday koan push
     story_viewed: bool = False
+    # App Store 5.1.2(i): explicit permission before any data goes to Claude.
+    # Default off; every Claude call is gated on this (see ai_copy.py).
+    ai_consent: bool = False
+    ai_consent_at: Optional[datetime] = None
 
 class PreferencesUpdate(BaseModel):
     micro_mode: Optional[MicroMode] = None
@@ -104,6 +108,7 @@ class PreferencesUpdate(BaseModel):
     quiet_hours_start: Optional[str] = None
     quiet_hours_end: Optional[str] = None
     story_viewed: Optional[bool] = None
+    ai_consent: Optional[bool] = None
 
 # Nudge Models
 class Nudge(BaseModel):

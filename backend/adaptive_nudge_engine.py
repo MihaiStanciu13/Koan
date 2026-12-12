@@ -31,7 +31,7 @@ only when signals and user patterns indicate the moment is appropriate.
 import logging
 import random
 from datetime import datetime, timedelta
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 from dataclasses import dataclass
 from enum import Enum
 from bson import ObjectId

@@ -8,10 +8,20 @@ from datetime import datetime, timedelta
 from typing import Optional
 from nudge_library import get_nudge_message, NUDGE_LIBRARY
 
-try:
-    import anthropic
-except ImportError:
-    anthropic = None
+
+# Static weekly reflections keyed by dominant category (used without AI consent
+# or when the model call fails).
+_STATIC_REFLECTION_BY_CATEGORY = {
+    "morning_boundary": "Your mornings have been starting on someone else's terms. The phone is there before the day has had a chance to begin.",
+    "movement": "Movement has been inconsistent this week. The body notices when it's not being used.",
+    "sleep": "Sleep patterns have been shifting. Consistency is what your body clock needs most.",
+    "attention": "Screen time and attention have been fragmented. The feed has been winning more than it should.",
+    "recovery": "Recovery signals have been low. The week has been heavy.",
+    "balance": "This week has had moments of real balance. That's worth carrying forward.",
+    "outdoor": "Time outside has been low this week. The body uses natural light for more than it's given credit for.",
+    "work_boundary": "Work has been bleeding into evenings and weekends. The recovery the week needs isn't happening.",
+}
+_STATIC_REFLECTIONS = set(_STATIC_REFLECTION_BY_CATEGORY.values()) | {"Koan has been observing your patterns this week."}
 
 
 # Bedtimes that vary by more than this (minutes) count as inconsistent.
@@ -705,20 +715,10 @@ class PatternDetector:
         baseline: dict,
     ) -> str:
         """
-        Generate a 2-3 sentence weekly narrative using the Anthropic API.
-        Falls back to hardcoded narratives if anthropic is unavailable or the call fails.
+        2-3 sentence weekly reflection. Claude words it (ai_copy, consent-gated,
+        guarded, model ANTHROPIC_MODEL_REFLECTION); otherwise a static text.
         """
-        # Hardcoded fallbacks keyed by dominant category
-        _fallbacks = {
-            "morning_boundary": "Your mornings have been starting on someone else's terms. The phone is there before the day has had a chance to begin.",
-            "movement": "Movement has been inconsistent this week. The body notices when it's not being used.",
-            "sleep": "Sleep patterns have been shifting. Consistency is what your body clock needs most.",
-            "attention": "Screen time and attention have been fragmented. The feed has been winning more than it should.",
-            "recovery": "Recovery signals have been low. The week has been heavy.",
-            "balance": "This week has had moments of real balance. That's worth carrying forward.",
-            "outdoor": "Time outside has been low this week. The body uses natural light for more than it's given credit for.",
-            "work_boundary": "Work has been bleeding into evenings and weekends. The recovery the week needs isn't happening.",
-        }
+        _fallbacks = _STATIC_REFLECTION_BY_CATEGORY
 
         # Derive dominant category from triggered patterns
         category_counts: dict = {}
@@ -727,83 +727,20 @@ class PatternDetector:
             category_counts[cat] = category_counts.get(cat, 0) + 1
         dominant = max(category_counts, key=category_counts.get) if category_counts else None
 
-        def _fallback() -> str:
-            return _fallbacks.get(dominant, "Koan has been observing your patterns this week.")
+        fallback = _fallbacks.get(dominant, "Koan has been observing your patterns this week.")
 
-        if anthropic is None:
-            return _fallback()
-
-        import os
-        api_key = os.getenv("ANTHROPIC_API_KEY")
-        if not api_key:
-            return _fallback()
-
-        try:
-            # Build a compact context summary
-            today = signals[0] if signals else {}
-            context = {
-                "patterns_detected": patterns_detected,
-                "dominant_category": dominant,
-                "signal_count": len(signals),
-                "avg_steps": round(baseline.get("avg_steps") or 0),
-                "avg_sleep_minutes": round(baseline.get("avg_sleep_duration") or 0),
-                "avg_screen_time_minutes": round(baseline.get("avg_screen_time") or 0),
-                "avg_pickups": round(baseline.get("avg_pickups") or 0),
-                "today_steps": today.get("steps", 0),
-                "today_sleep_minutes": today.get("sleep_duration_minutes", 0),
-                "today_screen_time_minutes": today.get("total_screen_time_minutes", 0),
-            }
-
-            _MODEL = "claude-haiku-4-5-20251001"
-            client = anthropic.AsyncAnthropic(api_key=api_key)
-            response = await client.messages.create(
-                model=_MODEL,
-                max_tokens=200,
-                system=(
-                    "You are Koan, a calm behavioral companion that helps people "
-                    "understand their wellbeing patterns. Write with a quiet, "
-                    "observational tone — like a sentence you'd underline in a book. "
-                    "No advice, no imperatives, no clichés. Never preachy."
-                ),
-                messages=[{
-                    "role": "user",
-                    "content": (
-                        f"Write a weekly reflection of 2-3 sentences based on this data:\n"
-                        f"{context}\n\n"
-                        "Observations should be grounded in the data. "
-                        "Do not mention specific numbers. "
-                        "Tone: understated, honest, not motivational."
-                    ),
-                }],
-            )
-            input_tokens = response.usage.input_tokens
-            output_tokens = response.usage.output_tokens
-            await self.db.api_usage.insert_one({
-                "user_id": user_id,
-                "timestamp": datetime.utcnow(),
-                "endpoint": "weekly_narrative",
-                "model": _MODEL,
-                "input_tokens": input_tokens,
-                "output_tokens": output_tokens,
-                "total_tokens": input_tokens + output_tokens,
-                "success": True,
-            })
-            return response.content[0].text.strip()
-        except Exception:
-            try:
-                await self.db.api_usage.insert_one({
-                    "user_id": user_id,
-                    "timestamp": datetime.utcnow(),
-                    "endpoint": "weekly_narrative",
-                    "model": "claude-haiku-4-5-20251001",
-                    "input_tokens": 0,
-                    "output_tokens": 0,
-                    "total_tokens": 0,
-                    "success": False,
-                })
-            except Exception:
-                pass
-            return _fallback()
+        # Only derived, non-numeric context leaves the server: which patterns
+        # were noticed and the dominant theme. No raw values, no averages.
+        from ai_copy import generate_weekly_reflection
+        pattern_words = sorted({t.replace("_", " ") for t in patterns_detected})
+        prompt = (
+            "Write this week's reflection from these observations.\n"
+            f"Dominant theme: {(dominant or 'none').replace('_', ' ')}\n"
+            f"Patterns noticed: {', '.join(pattern_words) if pattern_words else 'none in particular'}\n"
+            "Stay grounded in these observations only. Understated, honest, not motivational."
+        )
+        ai_text = await generate_weekly_reflection(self.db, user_id, prompt)
+        return ai_text or fallback
 
     async def detect_weekly_patterns(self, user_id: str) -> dict:
         """Generate a weekly narrative and pattern summary."""
@@ -826,7 +763,21 @@ class PatternDetector:
             category_counts[cat] = category_counts.get(cat, 0) + 1
         dominant = max(category_counts, key=category_counts.get) if category_counts else None
 
-        narrative = await self.generate_weekly_narrative(user_id, triggered, signals, baseline)
+        # One reflection per user per ISO week: the endpoint is hit on every
+        # Insights open, and each uncached call was a paid model request.
+        iso_year, iso_week, _ = datetime.utcnow().isocalendar()
+        week_key = f"{iso_year}-{iso_week:02d}"
+        cached = await self.db.weekly_reflections.find_one({"user_id": user_id, "week": week_key})
+        if cached and cached.get("narrative"):
+            narrative = cached["narrative"]
+        else:
+            narrative = await self.generate_weekly_narrative(user_id, triggered, signals, baseline)
+            if narrative and narrative not in _STATIC_REFLECTIONS:
+                await self.db.weekly_reflections.update_one(
+                    {"user_id": user_id, "week": week_key},
+                    {"$set": {"narrative": narrative, "created_at": datetime.utcnow()}},
+                    upsert=True,
+                )
 
         return {
             "narrative": narrative,

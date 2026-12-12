@@ -5,7 +5,6 @@ from typing import Dict
 from pydantic import BaseModel
 from pathlib import Path
 from dotenv import load_dotenv
-import os
 from models import PhoneBehavior, User
 from auth import get_current_user
 import logging

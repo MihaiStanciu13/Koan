@@ -24,10 +24,10 @@ load_dotenv(ROOT_DIR / '.env')
 from auth import router as auth_router, get_current_user, require_active_subscription, create_oauth_state, verify_oauth_state
 from behavioral_monitor import router as behavior_router
 from subscription import router as subscription_router
-from models import User, Preferences, PreferencesUpdate, Nudge, NudgeResponse, HealthSignalCreate, _utcnow
-from nudge_engine import get_pending_nudges, mark_nudge_delivered, mark_nudge_opened, create_nudge, deliver_nudge
+from models import User, Preferences, PreferencesUpdate, NudgeResponse, HealthSignalCreate, _utcnow
+from nudge_engine import get_pending_nudges, mark_nudge_delivered, mark_nudge_opened, deliver_nudge
 from nudge_orchestrator import NudgeOrchestrator
-from pattern_detector import PatternDetector, detect_weekly_patterns, learn_quiet_periods
+from pattern_detector import PatternDetector, learn_quiet_periods
 
 # Configure logging
 logging.basicConfig(
@@ -520,7 +520,13 @@ async def update_preferences(
 ):
     """Update user preferences"""
     update_dict = {k: v for k, v in updates.dict().items() if v is not None}
-    
+    if "ai_consent" in update_dict:
+        # Record when consent was given or withdrawn (audit trail for 5.1.2(i)).
+        update_dict["ai_consent_at"] = _utcnow()
+        if update_dict["ai_consent"] is False:
+            # Withdrawn: drop cached model-written reflections.
+            await db.weekly_reflections.delete_many({"user_id": current_user.id})
+
     await db.preferences.update_one(
         {"user_id": current_user.id},
         {"$set": update_dict}
@@ -1147,8 +1153,11 @@ async def get_usage_summary(
     total_tokens = sum(d.get("total_tokens", 0) for d in docs)
     nudge_calls = sum(1 for d in docs if d.get("endpoint") == "nudge_generate")
     narrative_calls = sum(1 for d in docs if d.get("endpoint") == "weekly_narrative")
-    # Haiku input rate approximation: $1 per million tokens
-    estimated_cost_usd = round(total_tokens * 0.000001, 6)
+    from ai_copy import estimate_cost_usd
+    estimated_cost_usd = estimate_cost_usd(docs)
+    fallbacks = await db.ai_fallbacks.count_documents(
+        {"user_id": current_user.id, "timestamp": {"$gte": cutoff}}
+    )
 
     return {
         "user_id": current_user.id,
@@ -1158,7 +1167,25 @@ async def get_usage_summary(
         "nudge_calls": nudge_calls,
         "narrative_calls": narrative_calls,
         "estimated_cost_usd": estimated_cost_usd,
+        "ai_fallbacks": fallbacks,
     }
+
+
+_ai_check_last: dict = {}
+
+
+@api_router.get("/admin/ai-check")
+async def ai_check(current_user: User = Depends(get_current_user)):
+    """Verify the Claude integration end to end with a synthetic prompt (no
+    user data is sent). At most once per minute per user."""
+    from ai_copy import self_check, FALLBACK_COUNTS
+    now = time.time()
+    if now - _ai_check_last.get(current_user.id, 0) < 60:
+        raise HTTPException(status_code=429, detail="Try again in a minute")
+    _ai_check_last[current_user.id] = now
+    result = await self_check()
+    result["fallbacks_since_start"] = dict(FALLBACK_COUNTS)
+    return result
 
 
 # Health check
